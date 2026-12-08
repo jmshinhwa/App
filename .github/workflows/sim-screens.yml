@@ -124,14 +124,17 @@ jobs:
           nohup npx rock start --port 8081 > "$RUNNER_TEMP/out/bundler.log" 2>&1 &
           sudo apt-get update -qq && sudo apt-get install -y -qq libnss3-tools mkcert && mkcert -install && npm run setup-https
           echo "127.0.0.1 dev.new.expensify.com" | sudo tee -a /etc/hosts
-          (sleep 5; curl -s -o /dev/null --max-time 1500 "http://localhost:8081/index.bundle?platform=android&dev=true" ; echo "bundle warm rc=$?" >> "$RUNNER_TEMP/out/bundler.log"; WEB_OPEN=false npm run web > "$RUNNER_TEMP/out/web-server.log" 2>&1) &
+          WEB_OPEN=false nohup npm run web > "$RUNNER_TEMP/out/web-server.log" 2>&1 &
+          (sleep 10; curl -s -o /dev/null --max-time 600 "http://localhost:8081/index.bundle?platform=android&dev=true") >/dev/null 2>&1 &
       - name: Write emulator script
         run: |
           cat > "$RUNNER_TEMP/android_run.sh" <<'SH'
           set -x
           O="$RUNNER_TEMP/out"
-          for i in $(seq 1 150); do grep -q "bundle warm" "$O/bundler.log" && break; sleep 10; done
+          adb root || true; adb wait-for-device; sleep 5
+          for i in $(seq 1 90); do grep -q "Compiled.*android" "$O/bundler.log" && break; sleep 10; done
           adb reverse tcp:8081 tcp:8081
+          adb reverse tcp:8082 tcp:8082
           adb install -r -t "$APK" || adb install -r -t -g "$APK"
           adb shell monkey -p "$APP_ID" -c android.intent.category.LAUNCHER 1
           sleep 60;  adb exec-out screencap -p > "$O/android-native-60s.png"
@@ -140,12 +143,14 @@ jobs:
           adb logcat -d -t 3000 > "$O/android-logcat.txt" || true
           # mWeb Chrome (best effort): trust-skip flag via chrome-command-line on the debuggable image
           for i in $(seq 1 90); do code=$(curl -sk -o /dev/null -w '%{http_code}' "$WEB_URL/" || true); [ "$code" = "200" ] && break; sleep 10; done
-          adb reverse tcp:8082 tcp:8082
-          adb root || true; sleep 3
+          adb shell pm grant com.android.chrome android.permission.POST_NOTIFICATIONS || true
           adb shell 'echo "_ --ignore-certificate-errors --disable-fre --no-default-browser-check --no-first-run --host-resolver-rules=\"MAP dev.new.expensify.com 127.0.0.1\"" > /data/local/tmp/chrome-command-line'
           adb shell chmod 644 /data/local/tmp/chrome-command-line
           adb shell am set-debug-app --persistent com.android.chrome || true
           adb shell am force-stop com.android.chrome || true
+          adb shell cat /data/local/tmp/chrome-command-line; adb shell getprop ro.debuggable
+          adb shell am start -a android.intent.action.VIEW -d "chrome://version" com.android.chrome; sleep 15
+          adb exec-out screencap -p > "$O/android-chrome-version.png"
           adb shell am start -a android.intent.action.VIEW -d "$WEB_URL/" com.android.chrome || adb shell am start -a android.intent.action.VIEW -d "$WEB_URL/"
           sleep 90; adb exec-out screencap -p > "$O/android-chrome-90s.png"
           sleep 60; adb exec-out screencap -p > "$O/android-chrome-150s.png"
@@ -196,8 +201,10 @@ jobs:
       - name: Start JS bundler and warm the bundle
         run: |
           nohup npx rock start --port 8081 > "$RUNNER_TEMP/out/bundler.log" 2>&1 &
-          sleep 5
-          curl -s -o /dev/null --max-time 1500 -w 'bundle http=%{http_code} %{time_total}s\n' "http://localhost:8081/index.bundle?platform=ios&dev=true" || true
+          sleep 10
+          (curl -s -o /dev/null --max-time 600 "http://localhost:8081/index.bundle?platform=ios&dev=true" >/dev/null 2>&1 &)
+          for i in $(seq 1 90); do grep -q "Compiled.*ios" "$RUNNER_TEMP/out/bundler.log" && break; sleep 10; done
+          grep -m1 "Compiled" "$RUNNER_TEMP/out/bundler.log" || tail -5 "$RUNNER_TEMP/out/bundler.log"
       - name: Boot simulator, install, launch, screenshot
         run: |
           set -x
