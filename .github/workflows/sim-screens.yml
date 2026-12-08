@@ -1,0 +1,231 @@
+# Test rig (owner fork only, not for upstream): build the app for a chosen branch and screenshot it on
+# iOS Simulator (+ Safari), Android emulator (+ Chrome) and desktop web (Chromium + WebKit). Manual trigger only.
+# Standard GitHub-hosted runners only. Native binaries come from Expensify's public Rock cache when the
+# fingerprint matches (rock.config.mjs publicAccess), otherwise they are built here.
+name: sim-screens
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch / tag / sha of this fork to test
+        type: string
+        default: main
+      platforms:
+        description: 'Which jobs: all | ios | android | web | ios,web ...'
+        type: string
+        default: all
+      macos_label:
+        description: Standard macOS runner label
+        type: string
+        default: macos-latest
+      path:
+        description: Optional deep-link path to open after the home screen (e.g. /settings)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  APP_ID: com.expensify.chat.dev
+  WEB_URL: https://dev.new.expensify.com:8082
+  SENTRY_DISABLE_AUTO_UPLOAD: 'true'
+
+jobs:
+  web:
+    if: inputs.platforms == 'all' || contains(inputs.platforms, 'web')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with: {ref: '${{ inputs.ref }}', persist-credentials: false}
+      - name: Free disk
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android || true; df -h /
+      - uses: ./.github/actions/composite/setupNode
+      - name: HTTPS + hosts
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libnss3-tools mkcert
+          mkcert -install
+          npm run setup-https
+          echo "127.0.0.1 dev.new.expensify.com" | sudo tee -a /etc/hosts
+      - name: Start dev web server
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          WEB_OPEN=false nohup npm run web > "$RUNNER_TEMP/out/web-server.log" 2>&1 &
+          for i in $(seq 1 120); do
+            code=$(curl -sk -o /dev/null -w '%{http_code}' "$WEB_URL/" || true)
+            [ "$code" = "200" ] && echo "up after $((i*10))s" && break
+            sleep 10
+          done
+          tail -5 "$RUNNER_TEMP/out/web-server.log"
+      - name: Playwright screenshots (chromium + webkit, desktop + phone)
+        run: |
+          mkdir -p "$RUNNER_TEMP/pw" && cd "$RUNNER_TEMP/pw"
+          npm init -y >/dev/null && npm i --no-audit --no-fund playwright@1 >/dev/null
+          npx playwright install --with-deps chromium webkit >/dev/null
+          cat > shot.mjs <<'JS'
+          import {chromium, webkit, devices} from 'playwright';
+          const base = process.env.WEB_URL, out = process.env.OUT, path = process.env.DEEP || '';
+          const runs = [
+            ['chromium-desktop', chromium, {viewport: {width: 1440, height: 900}}],
+            ['webkit-desktop', webkit, {viewport: {width: 1440, height: 900}}],
+            ['chromium-pixel7', chromium, devices['Pixel 7']],
+            ['webkit-iphone15', webkit, devices['iPhone 15']],
+          ];
+          for (const [name, type, opts] of runs) {
+            const b = await type.launch();
+            const ctx = await b.newContext({...opts, ignoreHTTPSErrors: true});
+            const p = await ctx.newPage();
+            const logs = [];
+            p.on('console', m => logs.push(`[${m.type()}] ${m.text()}`));
+            try {
+              await p.goto(base + '/', {waitUntil: 'load', timeout: 180000});
+              await p.waitForTimeout(25000);
+              await p.screenshot({path: `${out}/web-${name}.png`});
+              if (path) { await p.goto(base + path, {waitUntil: 'load', timeout: 120000}); await p.waitForTimeout(15000); await p.screenshot({path: `${out}/web-${name}-path.png`}); }
+              console.log(name, 'OK', await p.title());
+            } catch (e) { console.log(name, 'ERR', e.message); }
+            (await import('fs')).writeFileSync(`${out}/web-${name}-console.log`, logs.join('\n'));
+            await b.close();
+          }
+          JS
+          WEB_URL="$WEB_URL" OUT="$RUNNER_TEMP/out" DEEP="${{ inputs.path }}" node shot.mjs
+      - if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with: {name: web, path: '${{ runner.temp }}/out', if-no-files-found: warn}
+
+  android:
+    if: inputs.platforms == 'all' || contains(inputs.platforms, 'android')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with: {ref: '${{ inputs.ref }}', persist-credentials: false}
+      - name: Free disk + KVM
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/share/swift || true
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          df -h /; mkdir -p "$RUNNER_TEMP/out"
+      - uses: ./.github/actions/composite/setupNode
+      - id: java
+        uses: ./.github/actions/composite/getJavaVersion
+      - uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654
+        with: {distribution: temurin, java-version: '${{ steps.java.outputs.version }}', cache: gradle}
+      - name: Get debug APK (Rock remote cache, else local build)
+        run: |
+          set -o pipefail
+          npx rock build:android --variant developmentDebug --verbose --extra-params "-PreactNativeArchitectures=x86_64" 2>&1 | tee "$RUNNER_TEMP/out/android-build.log"
+          APK=$(find .rock android/app/build -name '*.apk' 2>/dev/null | grep -i debug | head -1)
+          echo "APK=$APK"; ls -la "$APK"; echo "APK=$PWD/$APK" >> "$GITHUB_ENV"
+      - name: Start JS bundler + web dev server (background)
+        run: |
+          nohup npx rock start --port 8081 > "$RUNNER_TEMP/out/bundler.log" 2>&1 &
+          sudo apt-get update -qq && sudo apt-get install -y -qq libnss3-tools mkcert && mkcert -install && npm run setup-https
+          echo "127.0.0.1 dev.new.expensify.com" | sudo tee -a /etc/hosts
+          (sleep 5; curl -s -o /dev/null --max-time 1500 "http://localhost:8081/index.bundle?platform=android&dev=true" ; echo "bundle warm rc=$?" >> "$RUNNER_TEMP/out/bundler.log"; WEB_OPEN=false npm run web > "$RUNNER_TEMP/out/web-server.log" 2>&1) &
+      - name: Write emulator script
+        run: |
+          cat > "$RUNNER_TEMP/android_run.sh" <<'SH'
+          set -x
+          O="$RUNNER_TEMP/out"
+          for i in $(seq 1 150); do grep -q "bundle warm" "$O/bundler.log" && break; sleep 10; done
+          adb reverse tcp:8081 tcp:8081
+          adb install -r -t "$APK" || adb install -r -t -g "$APK"
+          adb shell monkey -p "$APP_ID" -c android.intent.category.LAUNCHER 1
+          sleep 60;  adb exec-out screencap -p > "$O/android-native-60s.png"
+          sleep 90;  adb exec-out screencap -p > "$O/android-native-150s.png"
+          if [ -n "$DEEP" ]; then adb shell am start -a android.intent.action.VIEW -d "new-expensify-dev://$DEEP" "$APP_ID" || true; sleep 30; adb exec-out screencap -p > "$O/android-native-path.png"; fi
+          adb logcat -d -t 3000 > "$O/android-logcat.txt" || true
+          # mWeb Chrome (best effort): trust-skip flag via chrome-command-line on the debuggable image
+          for i in $(seq 1 90); do code=$(curl -sk -o /dev/null -w '%{http_code}' "$WEB_URL/" || true); [ "$code" = "200" ] && break; sleep 10; done
+          adb reverse tcp:8082 tcp:8082
+          adb root || true; sleep 3
+          adb shell 'echo "_ --ignore-certificate-errors --disable-fre --no-default-browser-check --no-first-run --host-resolver-rules=\"MAP dev.new.expensify.com 127.0.0.1\"" > /data/local/tmp/chrome-command-line'
+          adb shell chmod 644 /data/local/tmp/chrome-command-line
+          adb shell am set-debug-app --persistent com.android.chrome || true
+          adb shell am force-stop com.android.chrome || true
+          adb shell am start -a android.intent.action.VIEW -d "$WEB_URL/" com.android.chrome || adb shell am start -a android.intent.action.VIEW -d "$WEB_URL/"
+          sleep 90; adb exec-out screencap -p > "$O/android-chrome-90s.png"
+          sleep 60; adb exec-out screencap -p > "$O/android-chrome-150s.png"
+          adb shell pm list packages | grep -i -E "chrome|browser" > "$O/android-browsers.txt" || true
+          exit 0
+          SH
+      - name: Emulator run
+        uses: reactivecircus/android-emulator-runner@v2
+        env: {DEEP: '${{ inputs.path }}'}
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: bash "$RUNNER_TEMP/android_run.sh"
+      - if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with: {name: android, path: '${{ runner.temp }}/out', if-no-files-found: warn}
+
+  ios:
+    if: inputs.platforms == 'all' || contains(inputs.platforms, 'ios')
+    runs-on: ${{ inputs.macos_label }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with: {ref: '${{ inputs.ref }}', persist-credentials: false}
+      - name: Pick Xcode (pinned upstream version if present, else newest)
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          ls -d /Applications/Xcode*.app | tee "$RUNNER_TEMP/out/xcodes.txt"
+          WANT=$(grep -oE 'VERSION="[0-9.]+"' .github/actions/composite/getXcodeVersion/action.yml | cut -d'"' -f2)
+          X="/Applications/Xcode_${WANT}.app"; [ -d "$X" ] || X=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+          echo "DEVELOPER_DIR=$X/Contents/Developer" >> "$GITHUB_ENV"; echo "using $X (wanted $WANT)" | tee -a "$RUNNER_TEMP/out/xcodes.txt"
+          sw_vers; sysctl -n hw.memsize; df -h /
+      - uses: ./.github/actions/composite/setupNode
+      - uses: ruby/setup-ruby@afeafc3d1ab54a631816aba4c914a0081c12ff2f
+        with: {bundler-cache: true}
+      - uses: actions/cache@9255dc7a253b0ccc959486e2bca901246202afeb
+        with: {path: ios/Pods, key: 'pods-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(''ios/Podfile.lock'') }}'}
+      - name: Get simulator app (Rock remote cache, else local build)
+        run: |
+          set -o pipefail
+          npx rock build:ios --destination simulator --scheme "New Expensify Dev" --configuration DebugDevelopment --verbose 2>&1 | tee "$RUNNER_TEMP/out/ios-build.log"
+          APP=$(find .rock ios/build ~/Library/Developer/Xcode/DerivedData -type d -name '*.app' -path '*imulator*' 2>/dev/null | grep -v '/PlugIns/\|\.app/.*\.app' | head -1)
+          echo "APP=$APP"; ls "$APP" | head; echo "APP=$APP" >> "$GITHUB_ENV"
+      - name: Start JS bundler and warm the bundle
+        run: |
+          nohup npx rock start --port 8081 > "$RUNNER_TEMP/out/bundler.log" 2>&1 &
+          sleep 5
+          curl -s -o /dev/null --max-time 1500 -w 'bundle http=%{http_code} %{time_total}s\n' "http://localhost:8081/index.bundle?platform=ios&dev=true" || true
+      - name: Boot simulator, install, launch, screenshot
+        run: |
+          set -x
+          O="$RUNNER_TEMP/out"
+          UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys;d=json.load(sys.stdin)['devices'];print([x['udid'] for k in sorted(d,reverse=True) if 'iOS' in k for x in d[k] if x['name'].startswith('iPhone')][0])")
+          xcrun simctl list devices available | grep -m3 iPhone
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$UDID"; xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl install "$UDID" "$APP"
+          xcrun simctl launch "$UDID" "$APP_ID"
+          sleep 60;  xcrun simctl io "$UDID" screenshot "$O/ios-native-60s.png"
+          sleep 90;  xcrun simctl io "$UDID" screenshot "$O/ios-native-150s.png"
+          if [ -n "${{ inputs.path }}" ]; then xcrun simctl openurl "$UDID" "new-expensify-dev://${{ inputs.path }}" || true; sleep 30; xcrun simctl io "$UDID" screenshot "$O/ios-native-path.png"; fi
+          xcrun simctl spawn "$UDID" log show --last 5m --predicate 'process CONTAINS "Expensify"' > "$O/ios-app-log.txt" 2>&1 || true
+      - name: Safari on the simulator (dev web server)
+        continue-on-error: true
+        run: |
+          set -x
+          O="$RUNNER_TEMP/out"
+          pkill -f "rock start" || true
+          brew install mkcert nss >/dev/null; mkcert -install; npm run setup-https
+          echo "127.0.0.1 dev.new.expensify.com" | sudo tee -a /etc/hosts
+          xcrun simctl keychain "$UDID" add-root-cert "$(mkcert -CAROOT)/rootCA.pem"
+          WEB_OPEN=false nohup npm run web > "$O/web-server.log" 2>&1 &
+          for i in $(seq 1 120); do code=$(curl -sk -o /dev/null -w '%{http_code}' "$WEB_URL/" || true); [ "$code" = "200" ] && break; sleep 10; done
+          xcrun simctl openurl "$UDID" "$WEB_URL/"
+          sleep 90; xcrun simctl io "$UDID" screenshot "$O/ios-safari-90s.png"
+          sleep 60; xcrun simctl io "$UDID" screenshot "$O/ios-safari-150s.png"
+      - if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with: {name: ios, path: '${{ runner.temp }}/out', if-no-files-found: warn}
