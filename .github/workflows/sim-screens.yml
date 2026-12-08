@@ -132,6 +132,7 @@ jobs:
           set -x
           O="$RUNNER_TEMP/out"
           adb root || true; adb wait-for-device; sleep 5
+          adb shell settings put global hide_error_dialogs 1 || true   # no system "isn't responding" popups over the shots
           for i in $(seq 1 90); do grep -q "Compiled.*android" "$O/bundler.log" && break; sleep 10; done
           adb reverse tcp:8081 tcp:8081
           adb reverse tcp:8082 tcp:8082
