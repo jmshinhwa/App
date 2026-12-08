@@ -117,7 +117,7 @@ jobs:
         run: |
           set -o pipefail
           npx rock build:android --variant developmentDebug --verbose --extra-params "-PreactNativeArchitectures=x86_64" 2>&1 | tee "$RUNNER_TEMP/out/android-build.log"
-          APK=$(find .rock android/app/build -name '*.apk' 2>/dev/null | grep -i debug | head -1)
+          APK=$( (find .rock android/app/build -name '*.apk' 2>/dev/null || true) | grep -i debug | head -1)
           echo "APK=$APK"; ls -la "$APK"; echo "APK=$PWD/$APK" >> "$GITHUB_ENV"
       - name: Start JS bundler + web dev server (background)
         run: |
@@ -191,7 +191,7 @@ jobs:
         run: |
           set -o pipefail
           npx rock build:ios --destination simulator --scheme "New Expensify Dev" --configuration DebugDevelopment --verbose 2>&1 | tee "$RUNNER_TEMP/out/ios-build.log"
-          APP=$(find .rock ios/build ~/Library/Developer/Xcode/DerivedData -type d -name '*.app' -path '*imulator*' 2>/dev/null | grep -v '/PlugIns/\|\.app/.*\.app' | head -1)
+          APP=$( (find .rock ios/build ~/Library/Developer/Xcode/DerivedData -type d -name '*.app' 2>/dev/null || true) | grep -v '\.app/.*\.app' | head -1)
           echo "APP=$APP"; ls "$APP" | head; echo "APP=$APP" >> "$GITHUB_ENV"
       - name: Start JS bundler and warm the bundle
         run: |
