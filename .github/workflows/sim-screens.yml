@@ -5,8 +5,6 @@
 name: sim-screens
 
 on:
-  push:  # TEMP: only to register the workflow; every job is skipped on push
-    branches: [rig/sim-screens]
   workflow_dispatch:
     inputs:
       ref:
